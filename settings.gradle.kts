@@ -15,7 +15,6 @@ plugins {
 }
 
 dependencyResolutionManagement {
-    // Configure all projects' repositories
     repositories {
         mavenCentral()
 
