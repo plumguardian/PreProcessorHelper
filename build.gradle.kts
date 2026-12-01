@@ -1,3 +1,4 @@
+import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 //import org.jetbrains.intellij.platform.gradle.TestFrameworkType
 
 plugins {
@@ -16,4 +17,19 @@ dependencies {
         bundledPlugin("org.jetbrains.android")
 //        testFramework(TestFrameworkType.Platform)
     }
+}
+
+java {
+    withSourcesJar()
+    toolchain {
+        languageVersion.set(JavaLanguageVersion.of(25))
+    }
+}
+
+kotlin {
+    compilerOptions {
+        jvmTarget.set(JvmTarget.JVM_25)
+    }
+
+    jvmToolchain(25)
 }
