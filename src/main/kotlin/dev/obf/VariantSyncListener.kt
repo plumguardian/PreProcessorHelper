@@ -18,8 +18,11 @@ import com.intellij.openapi.externalSystem.util.task.TaskExecutionSpec
 import com.intellij.openapi.module.ModuleManager
 import com.intellij.openapi.project.Project
 import com.intellij.util.concurrency.AppExecutorUtil
+import org.gradle.tooling.GradleConnector
+import org.gradle.tooling.model.GradleProject
 import org.jetbrains.android.facet.AndroidFacet
 import org.jetbrains.plugins.gradle.util.GradleConstants
+import java.io.File
 
 @Service(Service.Level.PROJECT)
 class VariantSyncListener(private val project: Project) : Disposable {
@@ -48,6 +51,40 @@ class VariantSyncListener(private val project: Project) : Disposable {
 
     private fun detectPreProcessorProjects(rootProjectPath: String) {
         if (project.isDisposed) return
+
+        val taskExists = try {
+            GradleConnector.newConnector()
+                .forProjectDirectory(File(rootProjectPath))
+                .connect()
+                .use { connection ->
+                    val queue = ArrayDeque<GradleProject>()
+                    queue.addFirst(connection.getModel(
+                        GradleProject::class.java
+                    ))
+
+                    while (queue.isNotEmpty()) {
+                        val current = queue.removeFirst()
+
+                        if (current.tasks.any {
+                            it.name == "printPreProcessorProjects"
+                        }) {
+                            return@use true
+                        }
+
+                        queue.addAll(current.children)
+                    }
+
+                    false
+                }
+        } catch (e: Exception) {
+            logger.warn("Could not inspect Gradle tasks", e)
+            return
+        }
+
+        if (!taskExists) {
+            logger.info("printPreProcessorProjects not found; skipping")
+            return
+        }
 
         val outputListener = PreProcessorOutputListener()
 
