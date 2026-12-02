@@ -30,3 +30,51 @@ jobs:
 
       - name: Build
         run: ./gradlew buildPlugin
+
+      - name: Upload build artifacts (jar)
+        uses: actions/upload-artifact@v7
+        with:
+          name: jars
+          path: build/libs/*.jar
+          if-no-files-found: error
+
+      - name: Upload build artifacts (plugin)
+        uses: actions/upload-artifact@v7
+        with:
+          name: plugin
+          path: build/distributions/*.zip
+          if-no-files-found: error
+
+  attest-jars:
+    needs: build
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: jars
+          path: artifacts
+
+      - uses: actions/attest@v4
+        with:
+          subject-path: artifacts/*.jar
+
+  attest-plugin:
+    needs: build
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: plugin
+          path: artifacts
+
+      - uses: actions/attest@v4
+        with:
+          subject-path: artifacts/*.zip
