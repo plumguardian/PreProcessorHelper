@@ -5,6 +5,8 @@ import com.android.tools.idea.gradle.project.sync.GradleSyncState
 import com.intellij.execution.executors.DefaultRunExecutor
 import com.intellij.ide.util.PropertiesComponent
 import com.intellij.openapi.Disposable
+import com.intellij.openapi.application.ModalityState
+import com.intellij.openapi.application.ReadAction
 import com.intellij.openapi.components.Service
 import com.intellij.openapi.diagnostic.Logger
 import com.intellij.openapi.externalSystem.model.execution.ExternalSystemTaskExecutionSettings
@@ -12,13 +14,23 @@ import com.intellij.openapi.externalSystem.service.execution.ProgressExecutionMo
 import com.intellij.openapi.externalSystem.task.TaskCallback
 import com.intellij.openapi.externalSystem.util.ExternalSystemApiUtil
 import com.intellij.openapi.externalSystem.util.ExternalSystemUtil
+import com.intellij.openapi.externalSystem.util.task.TaskExecutionSpec
 import com.intellij.openapi.module.ModuleManager
 import com.intellij.openapi.project.Project
+import com.intellij.util.concurrency.AppExecutorUtil
 import org.jetbrains.android.facet.AndroidFacet
 import org.jetbrains.plugins.gradle.util.GradleConstants
 
 @Service(Service.Level.PROJECT)
 class VariantSyncListener(private val project: Project) : Disposable {
+    private val logger =
+        Logger.getInstance(VariantSyncListener::class.java)
+
+    private data class VariantInfo(
+        val gradlePath: String,
+        val variantName: String
+    )
+
     init {
         GradleSyncState.getInstance(project).subscribe(
             project,
@@ -34,12 +46,10 @@ class VariantSyncListener(private val project: Project) : Disposable {
         )
     }
 
-    private val logger = Logger.getInstance(VariantSyncListener::class.java)
-
     private fun detectPreProcessorProjects(rootProjectPath: String) {
-        val outputListener = PreProcessorOutputListener()
+        if (project.isDisposed) return
 
-        outputListener.start()
+        val outputListener = PreProcessorOutputListener()
 
         val settings = ExternalSystemTaskExecutionSettings().apply {
             externalProjectPath = rootProjectPath
@@ -47,87 +57,130 @@ class VariantSyncListener(private val project: Project) : Disposable {
             externalSystemIdString = GradleConstants.SYSTEM_ID.id
         }
 
-        ExternalSystemUtil.runTask(
-            settings,
-            DefaultRunExecutor.EXECUTOR_ID,
-            project,
-            GradleConstants.SYSTEM_ID,
-            object : TaskCallback {
-                override fun onSuccess() {
-                    val appliedPaths = outputListener.stop()
+        val callback = object : TaskCallback {
+            override fun onSuccess() {
+                if (project.isDisposed) return
 
-                    if (project.isDisposed) return
+                val appliedPaths = outputListener.getProjects()
 
-                    logger.info("Detected PreProcessor projects: $appliedPaths")
+                logger.info("Detected PreProcessor projects: $appliedPaths")
 
-                    processVariants(rootProjectPath, appliedPaths)
-                }
+                if (appliedPaths.isEmpty()) return
 
-                override fun onFailure() {
-                    outputListener.stop()
-                    logger.warn("Failed to detect PreProcessor projects")
-                }
-            },
-            ProgressExecutionMode.IN_BACKGROUND_ASYNC,
-            false
-        )
+                processVariants(rootProjectPath, appliedPaths)
+            }
+
+            override fun onFailure() {}
+        }
+
+        val spec = TaskExecutionSpec.create()
+            .withProject(project)
+            .withSystemId(GradleConstants.SYSTEM_ID)
+            .withExecutorId(DefaultRunExecutor.EXECUTOR_ID)
+            .withSettings(settings)
+            .withProgressExecutionMode(ProgressExecutionMode.IN_BACKGROUND_ASYNC)
+            .withCallback(callback)
+            .withListener(outputListener)
+            .dontNavigateToError()
+            .withActivateToolWindowBeforeRun(false)
+            .withActivateToolWindowOnFailure(false)
+            .build()
+
+        ExternalSystemUtil.runTask(spec)
     }
 
     private fun processVariants(
         rootProjectPath: String,
         appliedPaths: Set<String>
     ) {
-        val properties = PropertiesComponent.getInstance(project)
+        ReadAction.nonBlocking(java.util.concurrent.Callable {
+            if (project.isDisposed) return@Callable emptyList()
 
-        for (module in ModuleManager.getInstance(project).modules) {
-            val gradlePath = ExternalSystemApiUtil.getExternalProjectId(
-                module
-            ) ?: continue
+            val properties = PropertiesComponent.getInstance(project)
 
-            if (gradlePath !in appliedPaths) continue
+            ModuleManager.getInstance(project).modules.mapNotNull { module ->
+                val gradlePath =
+                    ExternalSystemApiUtil.getExternalProjectId(module)
+                        ?: return@mapNotNull null
 
-            val facet = AndroidFacet.getInstance(module) ?: continue
+                if (gradlePath !in appliedPaths)
+                    return@mapNotNull null
 
-            val variantName =
-                facet.properties.SELECTED_BUILD_VARIANT ?: continue
+                val facet = AndroidFacet.getInstance(module)
+                    ?: return@mapNotNull null
 
-            if (variantName.isBlank()) continue
+                val variantName =
+                    facet.properties.SELECTED_BUILD_VARIANT
+                        ?.takeIf { it.isNotBlank() }
+                        ?: return@mapNotNull null
 
-            val key = PROPERTY_PREFIX + gradlePath
-            val previousVariant = properties.getValue(key)
+                val key = PROPERTY_PREFIX + gradlePath
 
-            if (variantName == previousVariant) continue
+                if (variantName == properties.getValue(key))
+                    return@mapNotNull null
 
-            val taskName =
-                "${gradlePath}:applyPreprocess" +
-                        "${variantName.replaceFirstChar { it.uppercase() }}Sources"
+                VariantInfo(gradlePath, variantName)
+            }
+        }).finishOnUiThread(ModalityState.any()) { variants ->
+            if (!project.isDisposed && variants.isNotEmpty()) {
+                executeVariantTasks(rootProjectPath, variants)
+            }
+        }.submit(AppExecutorUtil.getAppExecutorService())
+    }
 
-            val settings = ExternalSystemTaskExecutionSettings().apply {
-                externalProjectPath = rootProjectPath
-                taskNames = mutableListOf(taskName)
-                externalSystemIdString = GradleConstants.SYSTEM_ID.id
+    private fun executeVariantTasks(
+        rootProjectPath: String,
+        variants: List<VariantInfo>
+    ) {
+        if (project.isDisposed) return
+
+        val taskNames = variants.map { info ->
+            "${info.gradlePath}:applyPreprocess" +
+                    "${info.variantName.replaceFirstChar { it.uppercase() }}Sources"
+        }
+
+        logger.info("Executing PreProcessor tasks: $taskNames")
+
+        val settings = ExternalSystemTaskExecutionSettings().apply {
+            externalProjectPath = rootProjectPath
+            this.taskNames = taskNames.toMutableList()
+            externalSystemIdString = GradleConstants.SYSTEM_ID.id
+        }
+
+        val callback = object : TaskCallback {
+            override fun onSuccess() {
+                if (project.isDisposed) return
+
+                val properties = PropertiesComponent.getInstance(project)
+
+                variants.forEach { info ->
+                    properties.setValue(
+                        PROPERTY_PREFIX + info.gradlePath,
+                        info.variantName
+                    )
+                }
+
+                logger.info("Successfully applied PreProcessor variants")
             }
 
-            ExternalSystemUtil.runTask(
-                settings,
-                DefaultRunExecutor.EXECUTOR_ID,
-                project,
-                GradleConstants.SYSTEM_ID,
-                object : TaskCallback {
-                    override fun onSuccess() {
-                        if (!project.isDisposed) {
-                            properties.setValue(key, variantName)
-                        }
-                    }
-
-                    override fun onFailure() {
-                        logger.warn("Failed to execute $taskName")
-                    }
-                },
-                ProgressExecutionMode.IN_BACKGROUND_ASYNC,
-                false
-            )
+            override fun onFailure() {
+                logger.warn("Failed to execute PreProcessor variant tasks: $taskNames")
+            }
         }
+
+        val spec = TaskExecutionSpec.create()
+            .withProject(project)
+            .withSystemId(GradleConstants.SYSTEM_ID)
+            .withExecutorId(DefaultRunExecutor.EXECUTOR_ID)
+            .withSettings(settings)
+            .withProgressExecutionMode(ProgressExecutionMode.IN_BACKGROUND_ASYNC)
+            .withCallback(callback)
+            .dontNavigateToError()
+            .withActivateToolWindowBeforeRun(false)
+            .withActivateToolWindowOnFailure(false)
+            .build()
+
+        ExternalSystemUtil.runTask(spec)
     }
 
     override fun dispose() {}

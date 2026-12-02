@@ -3,41 +3,32 @@ package dev.obf
 import com.intellij.execution.process.ProcessOutputType
 import com.intellij.openapi.externalSystem.model.task.ExternalSystemTaskId
 import com.intellij.openapi.externalSystem.model.task.ExternalSystemTaskNotificationListener
-import com.intellij.openapi.externalSystem.service.notification.ExternalSystemProgressNotificationManager
 import org.jetbrains.plugins.gradle.util.GradleConstants
 
-class PreProcessorOutputListener {
+class PreProcessorOutputListener : ExternalSystemTaskNotificationListener {
     private val output = StringBuilder()
 
-    private val manager =
-        ExternalSystemProgressNotificationManager.getInstance()
+    override fun onTaskOutput(
+        id: ExternalSystemTaskId,
+        text: String,
+        outputType: ProcessOutputType
+    ) {
+        if (id.projectSystemId != GradleConstants.SYSTEM_ID) return
+        if (outputType != ProcessOutputType.STDOUT) return
 
-    private val listener = object : ExternalSystemTaskNotificationListener {
-        override fun onTaskOutput(
-            id: ExternalSystemTaskId,
-            text: String,
-            outputType: ProcessOutputType
-        ) {
-            if (id.projectSystemId != GradleConstants.SYSTEM_ID) return
-            if (outputType != ProcessOutputType.STDOUT) return
-
-            synchronized(output) {
-                output.append(text)
-            }
+        synchronized(output) {
+            output.append(text)
         }
     }
 
-    fun start() {
+    @Suppress("unused")
+    fun reset() {
         synchronized(output) {
             output.clear()
         }
-
-        manager.addNotificationListener(listener)
     }
 
-    fun stop(): Set<String> {
-        manager.removeNotificationListener(listener)
-
+    fun getProjects(): Set<String> {
         return synchronized(output) {
             output.toString()
                 .lines()
