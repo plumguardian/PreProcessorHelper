@@ -17,7 +17,7 @@ pluginManagement {
 plugins {
     id("org.gradle.toolchains.foojay-resolver-convention") version "1.0.0"
     id("org.jetbrains.intellij.platform.settings") version "2.20.1"
-    id("com.gradle.develocity") version "4.6.1"
+    id("com.gradle.develocity") version "4.6.2"
 }
 
 develocity {
